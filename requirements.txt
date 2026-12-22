@@ -1,0 +1,5 @@
+tensorflow>=2.16
+numpy
+scipy
+pillow
+pytest

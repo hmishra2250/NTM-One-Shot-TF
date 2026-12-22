@@ -1,59 +1,87 @@
-import tensorflow as tf
-import numpy as np
-import pytest
+"""Builds one-shot episodes out of the Omniglot folders."""
 
 import os
-import random
-from Images import get_shuffled_images, time_offset_label, load_transform
 
-class OmniglotGenerator(object):
-    """Docstring for OmniglotGenerator"""
-    def __init__(self, data_folder, batch_size=1, nb_samples=5, nb_samples_per_class=10, max_rotation=-np.pi/6, max_shift=10, img_size=(20,20), max_iter=None):
-        super(OmniglotGenerator, self).__init__()
-        self.data_folder = data_folder
+import numpy as np
+
+from .Images import load_image, load_transform
+
+
+def find_character_folders(data_folder):
+    """Every folder below data_folder that directly holds .png drawings.
+
+    Omniglot is laid out as <alphabet>/<character>/<drawing>.png. Searching for the
+    drawings, not a fixed depth, means it does not matter whether the archive was
+    unpacked with or without its top-level images_background folder.
+    """
+    folders = sorted(root for root, _, files in os.walk(data_folder)
+                     if any(name.endswith(".png") for name in files))
+    if not folders:
+        raise FileNotFoundError(
+            "No Omniglot drawings under %r. See data/omniglot/README.md." % data_folder)
+    return folders
+
+
+class OmniglotGenerator:
+    """Endless iterator over batches of episodes.
+
+    Each batch is (images, labels) with shapes (B, T, pixels) and (B, T), where
+    T = nb_class * nb_samples_per_class.
+
+    max_rotation (degrees) and max_shift (pixels) augment each drawing at random.
+    The paper used 11.25 degrees and 10 pixels; both are off by default.
+    """
+
+    def __init__(self, data_folder, batch_size=16, nb_class=5, nb_samples_per_class=10,
+                 max_rotation=0., max_shift=0., img_size=(20, 20), seed=None):
+        self.characters = []
+        for folder in find_character_folders(data_folder):
+            drawings = [os.path.join(folder, name) for name in sorted(os.listdir(folder))
+                        if name.endswith(".png")]
+            if len(drawings) >= nb_samples_per_class:
+                self.characters.append(drawings)
+        if len(self.characters) < nb_class:
+            raise ValueError("Need %d characters with %d drawings each, found %d in %r." % (
+                nb_class, nb_samples_per_class, len(self.characters), data_folder))
+
         self.batch_size = batch_size
-        self.nb_samples = nb_samples
+        self.nb_class = nb_class
         self.nb_samples_per_class = nb_samples_per_class
         self.max_rotation = max_rotation
         self.max_shift = max_shift
         self.img_size = img_size
-        self.max_iter = max_iter
-        self.num_iter = 0
-        self.character_folders = [os.path.join(self.data_folder, family, character) \
-                                  for family in os.listdir(self.data_folder) \
-                                  if os.path.isdir(os.path.join(self.data_folder, family)) \
-                                  for character in os.listdir(os.path.join(self.data_folder, family))]
+        self.rng = np.random.default_rng(seed)
 
     def __iter__(self):
         return self
 
     def __next__(self):
-        return self.next()
+        episodes = [self.sample_episode() for _ in range(self.batch_size)]
+        images, labels = zip(*episodes)
+        return np.stack(images), np.stack(labels)
 
-    def next(self):
-        if (self.max_iter is None) or (self.num_iter < self.max_iter):
-            self.num_iter += 1
-            return (self.num_iter - 1), self.sample(self.nb_samples)
-        else:
-            raise StopIteration
+    def sample_episode(self):
+        """Pick characters, give them arbitrary labels, and shuffle their drawings.
 
-    def sample(self, nb_samples):
-        sampled_character_folders = random.sample(self.character_folders, nb_samples)
-        random.shuffle(sampled_character_folders)
+        Labels only mean something inside one episode: the same character can be 0
+        here and 3 in the next. The network therefore cannot store the answer in its
+        weights and has to use its memory.
+        """
+        characters = self.rng.choice(len(self.characters), self.nb_class, replace=False)
+        samples = [(label, path)
+                   for label, character in enumerate(characters)
+                   for path in self.rng.choice(self.characters[character],
+                                               self.nb_samples_per_class, replace=False)]
+        self.rng.shuffle(samples)
+        images = np.stack([self.load(str(path)).ravel() for _, path in samples])
+        labels = np.array([int(label) for label, _ in samples], dtype=np.int32)
+        return images, labels
 
-        example_inputs = np.zeros((self.batch_size, nb_samples * self.nb_samples_per_class, np.prod(self.img_size)), dtype=np.float32)
-        example_outputs = np.zeros((self.batch_size, nb_samples * self.nb_samples_per_class), dtype=np.float32)     #notice hardcoded np.float32 here and above, change it to something else in tf
-
-        for i in range(self.batch_size):
-            labels_and_images = get_shuffled_images(sampled_character_folders, range(nb_samples), nb_samples=self.nb_samples_per_class)
-            sequence_length = len(labels_and_images)
-            labels, image_files = zip(*labels_and_images)
-
-            angles = np.random.uniform(-self.max_rotation, self.max_rotation, size=sequence_length)
-            shifts = np.random.uniform(-self.max_shift, self.max_shift, size=sequence_length)
-
-            example_inputs[i] = np.asarray([load_transform(filename, angle=angle, s=shift, size=self.img_size).flatten() \
-                                            for (filename, angle, shift) in zip(image_files, angles, shifts)], dtype=np.float32)
-            example_outputs[i] = np.asarray(labels, dtype=np.int32)
-
-        return example_inputs, example_outputs
+    def load(self, path):
+        if not self.max_rotation and not self.max_shift:
+            return load_image(path, self.img_size)
+        return load_transform(
+            path,
+            angle=self.rng.uniform(-self.max_rotation, self.max_rotation),
+            shift=self.rng.uniform(-self.max_shift, self.max_shift, size=2),
+            size=self.img_size)

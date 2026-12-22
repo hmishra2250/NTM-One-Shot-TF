@@ -1,5 +1,7 @@
-*.pyc
-*.whl
-=1.11.0
-*.png
-.spyproject/
+__pycache__/
+.pytest_cache/
+.venv/
+
+# Downloaded or generated, see README.md
+data/omniglot/images_*
+checkpoints*/

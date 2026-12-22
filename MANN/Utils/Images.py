@@ -1,41 +1,33 @@
-import tensorflow as tf
+"""Loading and augmenting Omniglot drawings."""
+
+import functools
+
 import numpy as np
-import scipy.misc
-import matplotlib.pyplot as plt
-import os
-import random
-
-from scipy.ndimage import rotate,shift
-from scipy.misc import imread,imresize
+from PIL import Image
+from scipy.ndimage import rotate, shift as translate
 
 
-def get_shuffled_images(paths, labels, nb_samples=None):
-    if nb_samples is not None:
-        sampler = lambda x: random.sample(x, nb_samples)
-    else:
-        sampler = lambda x:x
+@functools.lru_cache(maxsize=None)
+def load_image(path, size=(20, 20)):
+    """The common case: no augmentation. Cached, since episodes reuse images."""
+    return load_transform(path, size=size)
 
-    images = [(i, os.path.join(path, image)) for i,path in zip(labels,paths) for image in sampler(os.listdir(path)) ]
-    random.shuffle(images)
-    return images
 
-def time_offset_label(labels_and_images):
-    labels, images = zip(*labels_and_images)
-    time_offset_labels = (None,) + labels[:-1]
-    return zip(images, time_offset_labels)
+def load_transform(path, angle=0., shift=(0, 0), size=(20, 20)):
+    """Load a drawing as a float array: 0 for paper, up to 1 for ink.
 
-def load_transform(image_path, angle=0., s=(0,0), size=(20,20)):
-    #Load the image
-    original = imread(image_path, flatten=True)
-    #Rotate the image
-    rotated = np.maximum(np.minimum(rotate(original, angle=angle, cval=1.), 1.), 0.)
-    #Shift the image
-    shifted = shift(rotated, shift=s)
-    #Resize the image
-    resized = np.asarray(imresize(rotated, size=size), dtype=np.float32) / 255 #Note here we coded manually as np.float32, it should be tf.float32
-    #Invert the image
-    inverted = 1. - resized
-    max_value = np.max(inverted)
-    if max_value > 0:
-        inverted /= max_value
-    return inverted
+    angle is in degrees and shift in pixels of the original 105x105 image.
+    """
+    with Image.open(path) as image:
+        # Files are black ink on white. Invert first, so the corners uncovered by
+        # rotating or shifting fill with 0, which is blank paper.
+        ink = 1. - np.asarray(image.convert("L"), dtype=np.float32) / 255.
+    if angle:
+        ink = rotate(ink, angle, reshape=False, order=1)
+    if any(shift):
+        ink = translate(ink, shift, order=1)
+
+    small = np.asarray(Image.fromarray(ink).resize(size, Image.BILINEAR))
+    # Shrinking 105 -> 20 averages thin strokes away; stretch back to full contrast.
+    peak = small.max()
+    return small / peak if peak > 0 else small

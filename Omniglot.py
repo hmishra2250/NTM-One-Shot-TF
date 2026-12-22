@@ -1,114 +1,106 @@
-import os
-os.environ['TF_CPP_MIN_LOG_LEVEL']='3'  #No logging TF
+"""Train a MANN on Omniglot and test it on alphabets it has never seen.
 
-import tensorflow as tf
-import numpy as np
+    python Omniglot.py                      # train, then evaluate
+    python Omniglot.py --steps 0 --resume   # only evaluate the saved model
+
+See data/omniglot/README.md for the dataset.
+"""
+
+import argparse
 import time
 
-from MANN.Model import memory_augmented_neural_network
+import numpy as np
+import tensorflow as tf
+
+from MANN.Model import MANN
 from MANN.Utils.Generator import OmniglotGenerator
-from MANN.Utils.Metrics import accuracy_instance
-from MANN.Utils.tf_utils import update_tensor
+from MANN.Utils.Metrics import accuracy_by_instance
 
-def omniglot():
-
-    sess = tf.InteractiveSession()
-
-    input_ph = tf.placeholder(dtype=tf.float32, shape=(16,50,400))   #(batch_size, time, input_dim)
-    target_ph = tf.placeholder(dtype=tf.int32, shape=(16,50))     #(batch_size, time)(label_indices)
-
-    ##Global variables for Omniglot Problem
-    nb_reads = 4
-    controller_size = 200
-    memory_shape = (128,40)
-    nb_class = 5
-    input_size = 20*20
-    batch_size = 16
-    nb_samples_per_class = 10
-
-    #Load Data
-    generator = OmniglotGenerator(data_folder='./data/omniglot', batch_size=batch_size, nb_samples=nb_class, nb_samples_per_class=nb_samples_per_class, max_rotation=0., max_shift=0., max_iter=None)
-    output_var, output_var_flatten, params = memory_augmented_neural_network(input_ph, target_ph, batch_size=batch_size, nb_class=nb_class, memory_shape=memory_shape, controller_size=controller_size, input_size=input_size, nb_reads=nb_reads)
-
-    print 'Compiling the Model'
-    
-
-    with tf.variable_scope("Weights", reuse=True):
-        W_key = tf.get_variable('W_key', shape=(nb_reads, controller_size, memory_shape[1]))
-        b_key = tf.get_variable('b_key', shape=(nb_reads, memory_shape[1]))
-        W_add = tf.get_variable('W_add', shape=(nb_reads, controller_size, memory_shape[1]))
-        b_add = tf.get_variable('b_add', shape=(nb_reads, memory_shape[1]))
-        W_sigma = tf.get_variable('W_sigma', shape=(nb_reads, controller_size, 1))
-        b_sigma = tf.get_variable('b_sigma', shape=(nb_reads, 1))
-        W_xh = tf.get_variable('W_xh', shape=(input_size + nb_class, 4 * controller_size))
-        b_h = tf.get_variable('b_xh', shape=(4 * controller_size))
-        W_o = tf.get_variable('W_o', shape=(controller_size + nb_reads * memory_shape[1], nb_class))
-        b_o = tf.get_variable('b_o', shape=(nb_class))
-        W_rh = tf.get_variable('W_rh', shape=(nb_reads * memory_shape[1], 4 * controller_size))
-        W_hh = tf.get_variable('W_hh', shape=(controller_size, 4 * controller_size))
-        gamma = tf.get_variable('gamma', shape=[1], initializer=tf.constant_initializer(0.95))
-
-    params = [W_key, b_key, W_add, b_add, W_sigma, b_sigma, W_xh, W_rh, W_hh, b_h, W_o, b_o]
-    
-    #output_var = tf.cast(output_var, tf.int32)
-    target_ph_oh = tf.one_hot(target_ph, depth=generator.nb_samples)
-    print 'Output, Target shapes: ',output_var.get_shape().as_list(), target_ph_oh.get_shape().as_list()
-    cost = tf.reduce_mean(tf.nn.softmax_cross_entropy_with_logits(logits=output_var, labels=target_ph_oh), name="cost")
-    opt = tf.train.AdamOptimizer(learning_rate=1e-3)
-    train_step = opt.minimize(cost, var_list=params)
-
-    #train_step = tf.train.AdamOptimizer(1e-3).minimize(cost)
-    accuracies = accuracy_instance(tf.argmax(output_var, axis=2), target_ph, batch_size=generator.batch_size)
-    sum_out = tf.reduce_sum(tf.reshape(tf.one_hot(tf.argmax(output_var, axis=2), depth=generator.nb_samples), (-1, generator.nb_samples)), axis=0)
-
-    print 'Done'
-
-    tf.summary.scalar('cost', cost)
-    for i in range(generator.nb_samples_per_class):
-    	tf.summary.scalar('accuracy-'+str(i), accuracies[i])
-    
-    merged = tf.summary.merge_all()
-    #writer = tf.summary.FileWriter('/tmp/tensorflow', graph=tf.get_default_graph())
-    train_writer = tf.summary.FileWriter('/tmp/tensorflow/', sess.graph)
-
-    t0 = time.time()
-    all_scores, scores, accs = [],[],np.zeros(generator.nb_samples_per_class)
+INPUT_SIZE = 20 * 20
 
 
-    sess.run(tf.global_variables_initializer())
-
-    print 'Training the model'
-
-
-
-    try:
-        for i, (batch_input, batch_output) in generator:
-            feed_dict = {
-                input_ph: batch_input,
-                target_ph: batch_output
-            }
-            #print batch_input.shape, batch_output.shape
-            train_step.run(feed_dict)
-            score = cost.eval(feed_dict)
-            acc = accuracies.eval(feed_dict)
-            temp = sum_out.eval(feed_dict)
-            summary = merged.eval(feed_dict)
-            train_writer.add_summary(summary, i)
-            print i, ' ',temp
-            all_scores.append(score)
-            scores.append(score)
-            accs += acc
-            if i>0 and not (i%100):
-                print(accs / 100.0)
-                print('Episode %05d: %.6f' % (i, np.mean(score)))
-                scores, accs = [], np.zeros(generator.nb_samples_per_class)
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0],
+                                     formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--train-data", default="data/omniglot/images_background")
+    parser.add_argument("--test-data", default="data/omniglot/images_evaluation")
+    parser.add_argument("--steps", type=int, default=20000, help="training steps, one batch each")
+    parser.add_argument("--batch-size", type=int, default=16, help="episodes per batch")
+    parser.add_argument("--classes", type=int, default=5, help="characters per episode")
+    parser.add_argument("--samples", type=int, default=10, help="drawings per character")
+    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--max-rotation", type=float, default=0., help="augmentation, degrees")
+    parser.add_argument("--max-shift", type=float, default=0., help="augmentation, pixels")
+    parser.add_argument("--test-batches", type=int, default=100)
+    parser.add_argument("--log-every", type=int, default=500)
+    parser.add_argument("--checkpoints", default="checkpoints")
+    parser.add_argument("--resume", action="store_true", help="start from the latest checkpoint")
+    parser.add_argument("--seed", type=int, default=0)
+    return parser.parse_args()
 
 
-    except KeyboardInterrupt:
-        print time.time() - t0
-        pass
+def evaluate(model, generator, nb_batches):
+    """Mean accuracy by instance. No weights change: all learning is in the memory."""
+    @tf.function
+    def predict(images, labels):
+        return tf.argmax(model(images, labels), axis=2)
 
-if __name__ == '__main__':
-    omniglot()
+    return np.mean([
+        accuracy_by_instance(predict(images, labels), labels,
+                             generator.nb_class, generator.nb_samples_per_class)
+        for _, (images, labels) in zip(range(nb_batches), generator)], axis=0)
 
 
+def report(title, accuracy):
+    print(title)
+    print("  instance  " + "".join("%7d" % (i + 1) for i in range(len(accuracy))))
+    print("  accuracy  " + "".join("%6.1f%%" % (100 * a) for a in accuracy), flush=True)
+
+
+def main():
+    args = parse_args()
+    tf.keras.utils.set_random_seed(args.seed)
+
+    episode = dict(batch_size=args.batch_size, nb_class=args.classes,
+                   nb_samples_per_class=args.samples)
+    train = OmniglotGenerator(args.train_data, max_rotation=args.max_rotation,
+                              max_shift=args.max_shift, seed=args.seed, **episode)
+    test = OmniglotGenerator(args.test_data, seed=args.seed + 1, **episode)
+
+    model = MANN(input_size=INPUT_SIZE, nb_class=args.classes)
+    optimizer = tf.keras.optimizers.Adam(args.learning_rate)
+    optimizer.build(model.trainable_variables)
+    checkpoint = tf.train.Checkpoint(model=model, optimizer=optimizer)
+    manager = tf.train.CheckpointManager(checkpoint, args.checkpoints, max_to_keep=1)
+    if args.resume:
+        if not manager.latest_checkpoint:
+            raise SystemExit("No checkpoint in %r to resume from." % args.checkpoints)
+        checkpoint.restore(manager.latest_checkpoint)
+
+    @tf.function
+    def train_step(images, labels):
+        with tf.GradientTape() as tape:
+            logits = model(images, labels)
+            loss = tf.reduce_mean(tf.nn.sparse_softmax_cross_entropy_with_logits(labels, logits))
+        gradients = tape.gradient(loss, model.trainable_variables)
+        optimizer.apply_gradients(zip(gradients, model.trainable_variables))
+        return loss, accuracy_by_instance(tf.argmax(logits, axis=2), labels,
+                                          args.classes, args.samples)
+
+    losses, accuracies, start = [], [], time.time()
+    for step, (images, labels) in zip(range(1, args.steps + 1), train):
+        loss, accuracy = train_step(images, labels)
+        losses.append(loss)
+        accuracies.append(accuracy)
+        if step % args.log_every == 0 or step == args.steps:
+            report("step %d  loss %.3f  %.0fs" % (step, np.mean(losses), time.time() - start),
+                   np.mean(accuracies, axis=0))
+            losses, accuracies = [], []
+            manager.save()
+
+    report("Test on %d unseen characters" % len(test.characters),
+           evaluate(model, test, args.test_batches))
+
+
+if __name__ == "__main__":
+    main()
