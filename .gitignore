@@ -5,3 +5,4 @@ __pycache__/
 # Downloaded or generated, see README.md
 data/omniglot/images_*
 checkpoints*/
+data/omniglot/*.zip
