@@ -48,20 +48,24 @@ python Omniglot.py --help        # episode size, augmentation, checkpoints, ...
 python -m pytest                 # optional
 ```
 
-A CPU is enough, but training takes hours.
+A CPU is enough. On a recent laptop processor (Core i7-14700HX) it does about 1,000 training steps a minute, so the default 20,000 steps take roughly 25 minutes.
 
-### Reading the output
+## Results
 
-```
-  instance        1      2      3  ...     10
-  accuracy    33.7%  25.8%  24.5%  ...  21.0%
-```
+Accuracy on 659 characters the network never saw in training, after 20,000 steps with the default settings (average of two runs):
 
-Accuracy is split by how often a character has already appeared in the episode. **Instance 1** is a guess, since the network has not been told the label yet (20% by chance, a little more by ruling out labels already taken). **Instance 2** is the one-shot result: the network has seen exactly one example. The numbers above are from early training, before it has learned to use its memory.
+| Time the character appears | 1st | 2nd | 3rd | 5th | 10th |
+| --- | --- | --- | --- | --- | --- |
+| **This code** | 27.6% | **69.2%** | 77.1% | 81.6% | 85.1% |
+| Paper | 36.4% | 82.8% | 91.0% | 94.9% | 98.1% |
+
+**How to read it.** The 1st time is a guess, since the network has not been told the label yet (chance is 20%). The 2nd time is the one-shot result: it has seen exactly one example. After that it keeps improving as more examples arrive.
+
+**Why it is below the paper.** These are not like-for-like runs. The paper trained on more characters (1,200 instead of 964), with shifted and rotated copies and extra classes made by turning characters 90, 180 and 270 degrees. The runs above used none of that, and they do better on training characters (78% the 2nd time, 90% the 10th), so some overfitting is likely. `--max-shift` and `--max-rotation` turn on the first part.
 
 ## What was wrong with the 2017 version
 
-If you used the old code, these are worth knowing.
+If you used the old code, these are worth knowing. The next section shows how much they matter.
 
 | 2017 | Paper and current code |
 | --- | --- |
@@ -72,6 +76,18 @@ If you used the old code, these are worth knowing.
 | Sigmoid for the LSTM candidate, usage decay 0.95 | tanh (eq. 13), 0.99 |
 | Accuracy was measured on training characters, right after training on them | Measured on the separate evaluation alphabets |
 | Random shifts were computed and then ignored, and rotation angles in radians were read as degrees | Both work |
+
+### How much did it matter?
+
+I trained the current code again with old mistakes put back, twice each, with the same 20,000 steps and the same test:
+
+| | 2nd time | 5th | 10th |
+| --- | --- | --- | --- |
+| Current code | 69.2% | 81.6% | 85.1% |
+| Only the most-used-slot mistake | 69.3% | 81.1% | 83.5% |
+| That one, plus double softmax, shared characters, sigmoid and 0.95 | 46.3% | 48.3% | 47.2% |
+
+Together the mistakes are costly: the network was still close to guessing after 10,000 steps, though it was still improving when the runs ended. The surprise is the first one. It looks like the worst bug in the list, yet on this task it makes almost no difference. I did not test the others one at a time, so I cannot say which of them does the damage.
 
 One difference from the paper remains: each head gets its own least-used slot, where equation 21 marks the same four slots for every head.
 
